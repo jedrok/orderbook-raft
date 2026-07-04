@@ -66,16 +66,43 @@ func NewState() *State {
 
 func Apply(s *State, cmd Command) (*State, []Trade, error) {
 
-	if cmd.Type == CommandSubmit {
-		_, ok := s.SeenClientOrderIDs[cmd.ClientOrderID]
-		if ok {
-			return s, nil, nil
+	if cmd.Type == CommandCancel {
+		// find and remove from Asks
+		for price, orders := range s.Asks {
+			for i, order := range orders {
+				if order.OrderID == cmd.OrderID {
+					s.Asks[price] = append(orders[:i], orders[i+1:]...)
+					if len(s.Asks[price]) == 0 {
+						delete(s.Asks, price)
+					}
+					return s, nil, nil
+				}
+			}
 		}
+		// find and remove from Bids
+		for price, orders := range s.Bids {
+			for i, order := range orders {
+				if order.OrderID == cmd.OrderID {
+					s.Bids[price] = append(orders[:i], orders[i+1:]...)
+					if len(s.Bids[price]) == 0 {
+						delete(s.Bids, price)
+					}
+					return s, nil, nil
+				}
+			}
+		}
+
+		return s, nil, nil
+	}
+
+	// check for duplicate orders
+	if _, ok := s.SeenClientOrderIDs[cmd.ClientOrderID]; ok {
+		return s, nil, nil
 	}
 
 	// assign the order a new order id
 	AssignedOrderID := s.NewOrderID
-	s.NewOrderID++ // increment for unique order id
+	s.NewOrderID++ // increment for unique order id on next submissions
 
 	incoming := Order{
 		ClientOrderID: cmd.ClientOrderID,
@@ -184,35 +211,6 @@ func Apply(s *State, cmd Command) (*State, []Trade, error) {
 
 	// mark the order as seen
 	s.SeenClientOrderIDs[incoming.ClientOrderID] = incoming.OrderID
-
-	if cmd.Type == CommandCancel {
-		// find and remove from Asks
-		for price, orders := range s.Asks {
-			for i, order := range orders {
-				if order.OrderID == cmd.OrderID {
-					s.Asks[price] = append(orders[:i], orders[i+1:]...)
-					if len(s.Asks[price]) == 0 {
-						delete(s.Asks, price)
-					}
-					return s, nil, nil
-				}
-			}
-		}
-		// find and remove from Bids
-		for price, orders := range s.Bids {
-			for i, order := range orders {
-				if order.OrderID == cmd.OrderID {
-					s.Bids[price] = append(orders[:i], orders[i+1:]...)
-					if len(s.Bids[price]) == 0 {
-						delete(s.Bids, price)
-					}
-					return s, nil, nil
-				}
-			}
-		}
-
-		return s, nil, nil
-	}
 
 	return s, trades, nil
 }

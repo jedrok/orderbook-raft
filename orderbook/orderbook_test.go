@@ -83,3 +83,46 @@ func TestApply_WalksMultipleLevels(t *testing.T) {
 		t.Errorf("Expected 5 quantity left at 105")
 	}
 }
+
+// two orders resting at the same price must fill in the order they arrived FIFO
+// earlier one fills first not partially both
+func TestApply_PriceTimePriority_FIFO(t *testing.T) {
+	s := NewState()
+
+	// identical sells at 100. mysell came first
+	Apply(s, Command{Type: CommandSubmit, ClientOrderID: "mysell", Side: Sell, PriceTicks: 100, Quantity: 10})
+	Apply(s, Command{Type: CommandSubmit, ClientOrderID: "brosell", Side: Sell, PriceTicks: 100, Quantity: 10})
+
+	// buy 15 at 100
+	_, trades, _ := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "dudebuy", Side: Buy, PriceTicks: 100, Quantity: 15})
+
+	if len(trades) != 2 {
+		t.Fatalf("Expected 2 trades, got %d", len(trades))
+	}
+	if trades[0].Quantity != 10 {
+		t.Errorf("Expected mysell to be fully filled first (qty 10), got %d", trades[0].Quantity)
+	}
+	if trades[1].Quantity != 5 {
+		t.Errorf("Expected bro to be partially filled (qty 5), got %d", trades[1].Quantity)
+	}
+	if s.Asks[100][0].ClientOrderID != "brosell" || s.Asks[100][0].Quantity != 5 {
+		t.Errorf("Expected brosell's order to be only one left with 5 qty")
+	}
+}
+
+// submitting the same ClientOrderID twice has no effect
+func TestApply_DuplicateClientOrderID_IsIdempotent(t *testing.T) {
+	s := NewState()
+
+	cmd := Command{Type: CommandSubmit, ClientOrderID: "doubledealer", Side: Buy, PriceTicks: 100, Quantity: 10}
+
+	Apply(s, cmd) // first order
+	Apply(s, cmd) // second oder
+
+	if len(s.Bids[100]) != 1 {
+		t.Errorf("Expected exactly 1 order on the book, got %d", len(s.Bids[100]))
+	}
+	if s.NewOrderID != 2 {
+		t.Errorf("Expected NewOrderID to only increment once, got %d", s.NewOrderID)
+	}
+}
