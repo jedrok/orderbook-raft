@@ -1,6 +1,7 @@
 package oderbook
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -124,5 +125,65 @@ func TestApply_DuplicateClientOrderID_IsIdempotent(t *testing.T) {
 	}
 	if s.NewOrderID != 2 {
 		t.Errorf("Expected NewOrderID to only increment once, got %d", s.NewOrderID)
+	}
+	order := s.Bids[100][0]
+
+	if order.Quantity != 10 {
+		t.Errorf("Expected qty 10 got %d", order.Quantity)
+	}
+}
+
+// cancelling resting order removes it from the book
+// if an order comes in later that would have crossed it, it should not match againts it anymore
+func TestApply_Cancel_RemovesRestingOrder(t *testing.T) {
+	s := NewState()
+
+	Apply(s, Command{Type: CommandSubmit, ClientOrderID: "seller", Side: Sell, PriceTicks: 100, Quantity: 10})
+
+	Apply(s, Command{Type: CommandCancel, OrderID: "1"})
+
+	// buyer tries to cross
+	_, trades, _ := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "buyer", Side: Buy, PriceTicks: 105, Quantity: 10})
+
+	if len(trades) != 0 {
+		t.Errorf("Expected 0 trades because the resting order was cancelled, got %d", len(trades))
+	}
+	if len(s.Asks[100]) != 0 {
+		t.Errorf("Expected 100 level Ask to be empty after cancel")
+	}
+}
+
+// cancelling order_id that does not exist must return gracefully
+func TestApply_Cancel_UnknownOrderID_NoError(t *testing.T) {
+	s := NewState()
+
+	// cancel id
+	_, _, err := Apply(s, Command{Type: CommandCancel, OrderID: "7373636"})
+
+	if err != nil {
+		t.Errorf("Expected no error when cancelling unknown ID, got %v", err)
+	}
+}
+
+// applying identical sequence of commands to two separate states must give identical book state result
+func TestApply_DeterministicAcrossIndependentRuns(t *testing.T) {
+	state1 := NewState()
+	state2 := NewState()
+
+	commands := []Command{
+		{Type: CommandSubmit, ClientOrderID: "1", Side: Buy, PriceTicks: 100, Quantity: 10},
+		{Type: CommandSubmit, ClientOrderID: "2", Side: Sell, PriceTicks: 110, Quantity: 5},
+		{Type: CommandSubmit, ClientOrderID: "3", Side: Buy, PriceTicks: 115, Quantity: 15}, // crosses the sell
+		{Type: CommandCancel, OrderID: "1"},                                                 // cancels the first buy
+		{Type: CommandSubmit, ClientOrderID: "4", Side: Sell, PriceTicks: 100, Quantity: 50},
+	}
+
+	for _, cmd := range commands {
+		Apply(state1, cmd)
+		Apply(state2, cmd)
+	}
+
+	if !reflect.DeepEqual(state1, state2) {
+		t.Errorf("States diverged! State 1 and State 2 are not byte for byte identical after identical commands")
 	}
 }
