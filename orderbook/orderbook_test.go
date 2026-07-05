@@ -173,17 +173,35 @@ func TestApply_DeterministicAcrossIndependentRuns(t *testing.T) {
 	commands := []Command{
 		{Type: CommandSubmit, ClientOrderID: "1", Side: Buy, PriceTicks: 100, Quantity: 10},
 		{Type: CommandSubmit, ClientOrderID: "2", Side: Sell, PriceTicks: 110, Quantity: 5},
-		{Type: CommandSubmit, ClientOrderID: "3", Side: Buy, PriceTicks: 115, Quantity: 15}, // crosses the sell
-		{Type: CommandCancel, OrderID: "1"},                                                 // cancels the first buy
+		{Type: CommandSubmit, ClientOrderID: "3", Side: Buy, PriceTicks: 115, Quantity: 15},
+		{Type: CommandCancel, OrderID: "1"},
 		{Type: CommandSubmit, ClientOrderID: "4", Side: Sell, PriceTicks: 100, Quantity: 50},
 	}
 
 	for _, cmd := range commands {
-		Apply(state1, cmd)
-		Apply(state2, cmd)
+		_, trades1, err1 := Apply(state1, cmd)
+		_, trades2, err2 := Apply(state2, cmd)
+
+		if err1 != nil || err2 != nil {
+			t.Fatal("unexpected error")
+		}
+
+		if len(trades1) != len(trades2) {
+			t.Fatalf("trade count diverged: %d vs %d", len(trades1), len(trades2))
+		}
+
+		// check contents ignore ID and timestamp
+		for i := range trades1 {
+			if trades1[i].PriceTicks != trades2[i].PriceTicks ||
+				trades1[i].Quantity != trades2[i].Quantity ||
+				trades1[i].RestingOrderID != trades2[i].RestingOrderID ||
+				trades1[i].AggressorOrderID != trades2[i].AggressorOrderID {
+				t.Fatalf("trade streams diverged at index %d", i)
+			}
+		}
 	}
 
 	if !reflect.DeepEqual(state1, state2) {
-		t.Errorf("States diverged! State 1 and State 2 are not byte for byte identical after identical commands")
+		t.Fatal("states diverged")
 	}
 }
