@@ -1,4 +1,4 @@
-package oderbook
+package orderbook
 
 import (
 	"fmt"

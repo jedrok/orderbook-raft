@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package orderbook;
+
+option go_package = "orderbook-raft/api";
+
+
+
+enum Side {
+  SIDE_UNSPECIFIED = 0;
+  BUY = 1;
+  SELL = 2;
+}
+
+message SubmitRequest {
+  string client_order_id = 1;
+  Side side = 2;
+  int64 price_ticks = 3;
+  int64 quantity = 4;
+}
+
+message SubmitResponse {
+  string order_id = 1;
+  bool accepted = 2;
+  string reject_reason = 3;
+}
+
+message CancelRequest {
+  string order_id = 1;
+}
+
+message CancelResponse {
+  bool cancelled = 1;
+  string reason = 2;
+}
+
+message StreamTradesRequest {
+}
+
+message Trade {
+  string trade_id = 1;
+  string resting_order_id = 2;
+  string aggressor_order_id = 3;
+  int64 price_ticks = 4;
+  int64 quantity = 5;
+  int64 timestamp_unix_nanos = 6;
+}
+
+
+service OrderBook {
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+
+  rpc Cancel(CancelRequest) returns (CancelResponse);
+
+  rpc StreamTrades(StreamTradesRequest) returns (stream Trade);
+}
