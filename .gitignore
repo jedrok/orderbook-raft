@@ -1,0 +1,13 @@
+# WAL data files
+*.wal
+orderbook.wal
+
+# Go build artifacts
+*.exe
+*.test
+*.out
+
+# Editor/OS
+.vscode/
+.idea/
+.DS_Store

@@ -1,4 +1,4 @@
-module orderbook
+module orderbook-raft
 
 go 1.26.4
 
