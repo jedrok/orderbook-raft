@@ -36,6 +36,7 @@ cd orderbook-raft
 make tidy    # pulls down go deps
 make proto   # generates go code from the .proto file
 make build   # just to make sure everything compiles
+make test    # run all tests 
 ```
 
 ## Running it
