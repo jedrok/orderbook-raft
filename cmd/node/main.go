@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
+	"os/signal"
 	"sync"
+	"syscall"
+	"time"
 
 	pb "orderbook-raft/api"
 	"orderbook-raft/orderbook"
@@ -28,32 +32,35 @@ func NewWALProposer(wal *storage.WAL, warmState *orderbook.State) server.Propose
 	}
 }
 
-func (p *walProposer) Propose(ctx context.Context, cmd orderbook.Command) (string, []orderbook.Trade, error) {
+func (p *walProposer) Propose(ctx context.Context, cmd orderbook.Command) (orderbook.ApplyResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	// Stamp wall clock once here so Apply never calls time.Now()
+	// On WAL replay the timestamp is already on the command and this is skipped
+	if cmd.TimestampUnixNs == 0 {
+		cmd.TimestampUnixNs = time.Now().UnixNano()
+	}
+
+	// Reject bad commands before they hit the WAL
+	if err := orderbook.Validate(cmd); err != nil {
+		return orderbook.ApplyResult{}, err
+	}
+
 	// append to WAL first
 	if err := p.wal.Append(cmd); err != nil {
-		return "", nil, fmt.Errorf("Wal append failed: %w", err)
+		// fsync/write failure should surface as error so client is not acknowledged
+		return orderbook.ApplyResult{}, fmt.Errorf("Wal append failed: %w", err)
 	}
 
 	// apply to in memory state
-	newState, trades, err := orderbook.Apply(p.state, cmd)
+	newState, result, err := orderbook.Apply(p.state, cmd)
 	if err != nil {
-		return "", nil, fmt.Errorf("Orderbook apply failed: %w", err)
+		return orderbook.ApplyResult{}, fmt.Errorf("Orderbook apply failed: %w", err)
 	}
 	p.state = newState
 
-	// resolve order id
-	var orderID string
-	switch cmd.Type {
-	case orderbook.CommandSubmit:
-		orderID = p.state.SeenClientOrderIDs[cmd.ClientOrderID]
-	case orderbook.CommandCancel:
-		orderID = cmd.OrderID
-	}
-
-	return orderID, trades, nil
+	return result, nil
 }
 
 func main() {
@@ -71,8 +78,11 @@ func main() {
 
 	// replay history to get memory warmed up
 	log.Println("Replaying WAL logs into memory..")
-	err = wal.Replay(func(cmd orderbook.Command) {
-		state, _, _ = orderbook.Apply(state, cmd)
+	err = wal.Replay(func(cmd orderbook.Command) error {
+		// Fail hard on apply errors so we never serve a lying book
+		var applyErr error
+		state, _, applyErr = orderbook.Apply(state, cmd)
+		return applyErr
 	})
 	if err != nil {
 		log.Fatalf("Failed to replay WAL: %v", err)
@@ -91,8 +101,24 @@ func main() {
 		log.Fatalf("Failed to listen: %v", err)
 	}
 
-	log.Println("Orderbook server listening on :50000...")
-	if err := grpcServer.Serve(listener); err != nil {
-		log.Fatalf("gRPC server failed: %v", err)
+	// Serve in the background so main can wait on SIGTERM/SIGINT
+	errCh := make(chan error, 1)
+	go func() {
+		log.Println("Orderbook server listening on :50000...")
+		errCh <- grpcServer.Serve(listener)
+	}()
+
+	// Graceful shutdown: finish in-flight RPCs, then close WAL
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	select {
+	case sig := <-sigCh:
+		log.Printf("Received %v, shutting down gracefully...", sig)
+		grpcServer.GracefulStop()
+	case err := <-errCh:
+		if err != nil {
+			log.Fatalf("gRPC server failed: %v", err)
+		}
 	}
 }

@@ -11,14 +11,15 @@ func TestApply_SimpleCross(t *testing.T) {
 	s := NewState()
 
 	// maker submits sell 10 @ $100
-	Apply(s, Command{Type: CommandSubmit, ClientOrderID: "hahswercd", Side: Sell, PriceTicks: 100, Quantity: 10})
+	Apply(s, Command{Type: CommandSubmit, ClientOrderID: "hahswercd", Side: Sell, PriceTicks: 100, Quantity: 10, TimestampUnixNs: 1})
 
 	// taker submits buy 5 @ $105
-	_, trades, err := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "ajdnfieiy", Side: Buy, PriceTicks: 105, Quantity: 5})
+	_, result, err := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "ajdnfieiy", Side: Buy, PriceTicks: 105, Quantity: 5, TimestampUnixNs: 2})
 
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
+	trades := result.Trades
 	if len(trades) != 1 {
 		t.Fatalf("Expected 1 trade, got %d", len(trades))
 	}
@@ -27,6 +28,13 @@ func TestApply_SimpleCross(t *testing.T) {
 	}
 	if trades[0].Quantity != 5 {
 		t.Errorf("Expected trade quantity 5, got %d", trades[0].Quantity)
+	}
+	// C1: trade id comes from TradeSeq, timestamp from command.
+	if trades[0].ID != "t-1" {
+		t.Errorf("Expected trade id t-1, got %s", trades[0].ID)
+	}
+	if trades[0].TimestampUnixNs != 2 {
+		t.Errorf("Expected timestamp 2, got %d", trades[0].TimestampUnixNs)
 	}
 	if s.Asks[100][0].Quantity != 5 {
 		t.Errorf("Expected resting order to have 5 quantity left, got %d", s.Asks[100][0].Quantity)
@@ -41,10 +49,10 @@ func TestApply_NoCross_RestsOnBook(t *testing.T) {
 	Apply(s, Command{Type: CommandSubmit, ClientOrderID: "naxhcudi", Side: Sell, PriceTicks: 100, Quantity: 10})
 
 	// submit buy 10 @ $90 too low and wont cross
-	_, trades, _ := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "aowieurs", Side: Buy, PriceTicks: 90, Quantity: 10})
+	_, result, _ := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "aowieurs", Side: Buy, PriceTicks: 90, Quantity: 10})
 
-	if len(trades) != 0 {
-		t.Fatalf("Expected 0 trades, got %d", len(trades))
+	if len(result.Trades) != 0 {
+		t.Fatalf("Expected 0 trades, got %d", len(result.Trades))
 	}
 	if len(s.Bids[90]) != 1 {
 		t.Errorf("Expected incoming buy order to rest on book at 90")
@@ -64,8 +72,9 @@ func TestApply_WalksMultipleLevels(t *testing.T) {
 	Apply(s, Command{Type: CommandSubmit, ClientOrderID: "mxnchdue", Side: Sell, PriceTicks: 105, Quantity: 10})
 
 	// large buy at 110 for 15 qty
-	_, trades, _ := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "xcdfsts", Side: Buy, PriceTicks: 110, Quantity: 15})
+	_, result, _ := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "xcdfsts", Side: Buy, PriceTicks: 110, Quantity: 15})
 
+	trades := result.Trades
 	if len(trades) != 2 {
 		t.Fatalf("Expected 2 trades, got %d", len(trades))
 	}
@@ -95,8 +104,9 @@ func TestApply_PriceTimePriority_FIFO(t *testing.T) {
 	Apply(s, Command{Type: CommandSubmit, ClientOrderID: "brosell", Side: Sell, PriceTicks: 100, Quantity: 10})
 
 	// buy 15 at 100
-	_, trades, _ := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "dudebuy", Side: Buy, PriceTicks: 100, Quantity: 15})
+	_, result, _ := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "dudebuy", Side: Buy, PriceTicks: 100, Quantity: 15})
 
+	trades := result.Trades
 	if len(trades) != 2 {
 		t.Fatalf("Expected 2 trades, got %d", len(trades))
 	}
@@ -111,15 +121,27 @@ func TestApply_PriceTimePriority_FIFO(t *testing.T) {
 	}
 }
 
-// submitting the same ClientOrderID twice has no effect
+// submitting the same ClientOrderID twice has no effect and is marked Duplicate (C2)
 func TestApply_DuplicateClientOrderID_IsIdempotent(t *testing.T) {
 	s := NewState()
 
 	cmd := Command{Type: CommandSubmit, ClientOrderID: "doubledealer", Side: Buy, PriceTicks: 100, Quantity: 10}
 
-	Apply(s, cmd) // first order
-	Apply(s, cmd) // second oder
+	_, first, err := Apply(s, cmd)
+	if err != nil {
+		t.Fatalf("first submit: %v", err)
+	}
+	_, second, err := Apply(s, cmd)
+	if err != nil {
+		t.Fatalf("second submit: %v", err)
+	}
 
+	if !second.Duplicate {
+		t.Errorf("Expected Duplicate=true on second submit")
+	}
+	if second.OrderID != first.OrderID {
+		t.Errorf("Expected duplicate to return original order id %s, got %s", first.OrderID, second.OrderID)
+	}
 	if len(s.Bids[100]) != 1 {
 		t.Errorf("Expected exactly 1 order on the book, got %d", len(s.Bids[100]))
 	}
@@ -133,6 +155,15 @@ func TestApply_DuplicateClientOrderID_IsIdempotent(t *testing.T) {
 	}
 }
 
+// empty ClientOrderID is rejected (C2)
+func TestApply_EmptyClientOrderID_Rejected(t *testing.T) {
+	s := NewState()
+	_, _, err := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "", Side: Buy, PriceTicks: 100, Quantity: 1})
+	if err != ErrEmptyClientOrderID {
+		t.Fatalf("expected ErrEmptyClientOrderID, got %v", err)
+	}
+}
+
 // cancelling resting order removes it from the book
 // if an order comes in later that would have crossed it, it should not match againts it anymore
 func TestApply_Cancel_RemovesRestingOrder(t *testing.T) {
@@ -140,68 +171,91 @@ func TestApply_Cancel_RemovesRestingOrder(t *testing.T) {
 
 	Apply(s, Command{Type: CommandSubmit, ClientOrderID: "seller", Side: Sell, PriceTicks: 100, Quantity: 10})
 
-	Apply(s, Command{Type: CommandCancel, OrderID: "1"})
+	_, cancelResult, err := Apply(s, Command{Type: CommandCancel, OrderID: "1"})
+	if err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if !cancelResult.Canceled {
+		t.Errorf("Expected Canceled=true for known order")
+	}
 
 	// buyer tries to cross
-	_, trades, _ := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "buyer", Side: Buy, PriceTicks: 105, Quantity: 10})
+	_, result, _ := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "buyer", Side: Buy, PriceTicks: 105, Quantity: 10})
 
-	if len(trades) != 0 {
-		t.Errorf("Expected 0 trades because the resting order was cancelled, got %d", len(trades))
+	if len(result.Trades) != 0 {
+		t.Errorf("Expected 0 trades because the resting order was cancelled, got %d", len(result.Trades))
 	}
 	if len(s.Asks[100]) != 0 {
 		t.Errorf("Expected 100 level Ask to be empty after cancel")
 	}
 }
 
-// cancelling order_id that does not exist must return gracefully
+// cancelling order_id that does not exist must return Canceled=false, no error (M1)
 func TestApply_Cancel_UnknownOrderID_NoError(t *testing.T) {
 	s := NewState()
 
 	// cancel id
-	_, _, err := Apply(s, Command{Type: CommandCancel, OrderID: "7373636"})
+	_, result, err := Apply(s, Command{Type: CommandCancel, OrderID: "7373636"})
 
 	if err != nil {
 		t.Errorf("Expected no error when cancelling unknown ID, got %v", err)
 	}
+	if result.Canceled {
+		t.Errorf("Expected Canceled=false for unknown order id")
+	}
 }
 
 // applying identical sequence of commands to two separate states must give identical book state result
+// including trade ids/timestamps now that Apply is deterministic (C1)
 func TestApply_DeterministicAcrossIndependentRuns(t *testing.T) {
 	state1 := NewState()
 	state2 := NewState()
 
 	commands := []Command{
-		{Type: CommandSubmit, ClientOrderID: "1", Side: Buy, PriceTicks: 100, Quantity: 10},
-		{Type: CommandSubmit, ClientOrderID: "2", Side: Sell, PriceTicks: 110, Quantity: 5},
-		{Type: CommandSubmit, ClientOrderID: "3", Side: Buy, PriceTicks: 115, Quantity: 15},
+		{Type: CommandSubmit, ClientOrderID: "1", Side: Buy, PriceTicks: 100, Quantity: 10, TimestampUnixNs: 100},
+		{Type: CommandSubmit, ClientOrderID: "2", Side: Sell, PriceTicks: 110, Quantity: 5, TimestampUnixNs: 200},
+		{Type: CommandSubmit, ClientOrderID: "3", Side: Buy, PriceTicks: 115, Quantity: 15, TimestampUnixNs: 300},
 		{Type: CommandCancel, OrderID: "1"},
-		{Type: CommandSubmit, ClientOrderID: "4", Side: Sell, PriceTicks: 100, Quantity: 50},
+		{Type: CommandSubmit, ClientOrderID: "4", Side: Sell, PriceTicks: 100, Quantity: 50, TimestampUnixNs: 400},
 	}
 
 	for _, cmd := range commands {
-		_, trades1, err1 := Apply(state1, cmd)
-		_, trades2, err2 := Apply(state2, cmd)
+		_, r1, err1 := Apply(state1, cmd)
+		_, r2, err2 := Apply(state2, cmd)
 
 		if err1 != nil || err2 != nil {
 			t.Fatal("unexpected error")
 		}
 
-		if len(trades1) != len(trades2) {
-			t.Fatalf("trade count diverged: %d vs %d", len(trades1), len(trades2))
+		// Full trade equality — ids and timestamps must match too (C1).
+		if !reflect.DeepEqual(r1.Trades, r2.Trades) {
+			t.Fatalf("trade streams diverged: %+v vs %+v", r1.Trades, r2.Trades)
 		}
-
-		// check contents ignore ID and timestamp
-		for i := range trades1 {
-			if trades1[i].PriceTicks != trades2[i].PriceTicks ||
-				trades1[i].Quantity != trades2[i].Quantity ||
-				trades1[i].RestingOrderID != trades2[i].RestingOrderID ||
-				trades1[i].AggressorOrderID != trades2[i].AggressorOrderID {
-				t.Fatalf("trade streams diverged at index %d", i)
-			}
+		if r1.OrderID != r2.OrderID || r1.Canceled != r2.Canceled || r1.Duplicate != r2.Duplicate {
+			t.Fatalf("apply results diverged: %+v vs %+v", r1, r2)
 		}
 	}
 
 	if !reflect.DeepEqual(state1, state2) {
 		t.Fatal("states diverged")
+	}
+}
+
+// sell aggressor path should match resting bids (minor gap called out in mentorship notes)
+func TestApply_SellAggressor_CrossesBid(t *testing.T) {
+	s := NewState()
+	Apply(s, Command{Type: CommandSubmit, ClientOrderID: "bid1", Side: Buy, PriceTicks: 100, Quantity: 5, TimestampUnixNs: 1})
+	_, result, err := Apply(s, Command{Type: CommandSubmit, ClientOrderID: "ask1", Side: Sell, PriceTicks: 95, Quantity: 3, TimestampUnixNs: 2})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.Trades) != 1 {
+		t.Fatalf("expected 1 trade, got %d", len(result.Trades))
+	}
+	if result.Trades[0].PriceTicks != 100 {
+		t.Errorf("expected resting bid price 100, got %d", result.Trades[0].PriceTicks)
+	}
+	if s.Bids[100][0].Quantity != 2 {
+		t.Errorf("expected 2 qty left on bid, got %d", s.Bids[100][0].Quantity)
 	}
 }

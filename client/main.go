@@ -9,6 +9,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 func main() {
@@ -32,7 +33,12 @@ func main() {
 		for {
 			trade, err := stream.Recv()
 			if err != nil {
-				log.Printf("stream disconnected or ended: %v", err)
+				// Surface gRPC code so ResourceExhausted vs disconnect is obvious
+				if st, ok := status.FromError(err); ok {
+					log.Printf("stream ended: code=%s msg=%s", st.Code(), st.Message())
+				} else {
+					log.Printf("stream disconnected or ended: %v", err)
+				}
 				return
 			}
 			log.Printf("Trade matched! ID: %s | Price: %d | Qty: %d", trade.TradeId, trade.PriceTicks, trade.Quantity)
@@ -67,17 +73,22 @@ func main() {
 	}
 	log.Printf("Submitted Buy Order: Accepted=%v, OrderID=%s, RejectReason='%s'", buyRes.Accepted, buyRes.OrderId, buyRes.RejectReason)
 
-	// invalid order
-	badRes, err := client.Submit(context.Background(), &pb.SubmitRequest{
+	// invalid order, server now returns InvalidArgument instead of Accepted=false
+	_, err = client.Submit(context.Background(), &pb.SubmitRequest{
 		ClientOrderId: "bad-1",
 		Side:          pb.Side_BUY,
 		PriceTicks:    0, // should be rejected
 		Quantity:      10,
 	})
 	if err != nil {
-		log.Fatalf("Submit failed: %v", err)
+		if st, ok := status.FromError(err); ok {
+			log.Printf("Submitted Bad Order: gRPC code=%s msg=%s", st.Code(), st.Message())
+		} else {
+			log.Printf("Submitted Bad Order: error=%v", err)
+		}
+	} else {
+		log.Printf("Submitted Bad Order: unexpectedly accepted")
 	}
-	log.Printf("Submitted Bad Order: Accepted=%v, RejectReason='%s'", badRes.Accepted, badRes.RejectReason)
 
 	time.Sleep(1 * time.Second)
 	log.Println("Client shutting down cleanly")

@@ -1,8 +1,8 @@
 package orderbook
 
 import (
+	"errors"
 	"fmt"
-	"time"
 )
 
 type Side int
@@ -44,13 +44,37 @@ type Command struct {
 	Side          Side
 	PriceTicks    int64
 	Quantity      int64
+	// TimestampUnixNs is stamped once at propose time and not inside Apply so
+	// trade timestamps stay identical across WAL replay
+	TimestampUnixNs int64
 }
+
+// ApplyResult is what Apply returns besides the new state
+// Callers use these fields instead of guessing from side effects
+type ApplyResult struct {
+	OrderID   string
+	Trades    []Trade
+	Canceled  bool // true only when a cancel actually removed an order
+	Duplicate bool // true when ClientOrderID was already seen
+}
+
+// Validation errors from Apply/Validate mapped to gRPC codes at the edge
+var (
+	ErrEmptyClientOrderID = errors.New("client_order_id cannot be empty")
+	ErrEmptyOrderID       = errors.New("order_id cannot be empty")
+	ErrInvalidQuantity    = errors.New("quantity must be greater than zero")
+	ErrInvalidPrice       = errors.New("price must be greater than zero")
+	ErrInvalidSide        = errors.New("invalid side")
+)
 
 type State struct {
 	Bids               map[int64][]Order
 	Asks               map[int64][]Order
 	SeenClientOrderIDs map[string]string
 	NewOrderID         uint64
+	// TradeSeq is a monotonic counter used for trade IDs so Apply never
+	// needs time.Now(). it survives replay because it lives in State
+	TradeSeq uint64
 }
 
 func NewState() *State {
@@ -60,11 +84,44 @@ func NewState() *State {
 		Asks:               make(map[int64][]Order),
 		SeenClientOrderIDs: make(map[string]string),
 		NewOrderID:         1,
+		TradeSeq:           1,
 	}
 
 }
 
-func Apply(s *State, cmd Command) (*State, []Trade, error) {
+// Validate checks command fields that do not depend on book state
+// Propose should call this before WAL append so bad commands are never logged
+func Validate(cmd Command) error {
+	switch cmd.Type {
+	case CommandCancel:
+		if cmd.OrderID == "" {
+			return ErrEmptyOrderID
+		}
+		return nil
+	case CommandSubmit:
+		if cmd.ClientOrderID == "" {
+			return ErrEmptyClientOrderID
+		}
+		if cmd.Quantity <= 0 {
+			return ErrInvalidQuantity
+		}
+		if cmd.PriceTicks <= 0 {
+			return ErrInvalidPrice
+		}
+		if cmd.Side != Buy && cmd.Side != Sell {
+			return ErrInvalidSide
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown command type: %v", cmd.Type)
+	}
+}
+
+func Apply(s *State, cmd Command) (*State, ApplyResult, error) {
+	// Defense in depth: same checks as Propose, so replay fails hard on junk
+	if err := Validate(cmd); err != nil {
+		return s, ApplyResult{}, err
+	}
 
 	if cmd.Type == CommandCancel {
 		// find and remove from Asks
@@ -75,7 +132,8 @@ func Apply(s *State, cmd Command) (*State, []Trade, error) {
 					if len(s.Asks[price]) == 0 {
 						delete(s.Asks, price)
 					}
-					return s, nil, nil
+					// Honest cancel result. only true when something was removed
+					return s, ApplyResult{OrderID: cmd.OrderID, Canceled: true}, nil
 				}
 			}
 		}
@@ -87,17 +145,18 @@ func Apply(s *State, cmd Command) (*State, []Trade, error) {
 					if len(s.Bids[price]) == 0 {
 						delete(s.Bids, price)
 					}
-					return s, nil, nil
+					return s, ApplyResult{OrderID: cmd.OrderID, Canceled: true}, nil
 				}
 			}
 		}
 
-		return s, nil, nil
+		// Unknown order_id is not an error; report Canceled=false so the API does not lie
+		return s, ApplyResult{OrderID: cmd.OrderID, Canceled: false}, nil
 	}
 
-	// check for duplicate orders
-	if _, ok := s.SeenClientOrderIDs[cmd.ClientOrderID]; ok {
-		return s, nil, nil
+	// Duplicate ClientOrderID: no second fill, surface existing order id
+	if existingID, ok := s.SeenClientOrderIDs[cmd.ClientOrderID]; ok {
+		return s, ApplyResult{OrderID: existingID, Duplicate: true}, nil
 	}
 
 	// assign the order a new order id
@@ -133,15 +192,16 @@ func Apply(s *State, cmd Command) (*State, []Trade, error) {
 				matchedQty = resting.Quantity
 			}
 
-			// create the trade
+			// Trade ID + timestamp come from state/command, never time.Now()
 			trade := Trade{
-				ID:               fmt.Sprintf("t-%d", time.Now().UnixNano()),
+				ID:               fmt.Sprintf("t-%d", s.TradeSeq),
 				RestingOrderID:   resting.OrderID,
 				AggressorOrderID: incoming.OrderID,
 				PriceTicks:       bestAskPrice, // price of resting order
 				Quantity:         matchedQty,
-				TimestampUnixNs:  time.Now().UnixNano(),
+				TimestampUnixNs:  cmd.TimestampUnixNs,
 			}
+			s.TradeSeq++
 
 			trades = append(trades, trade)
 
@@ -174,14 +234,16 @@ func Apply(s *State, cmd Command) (*State, []Trade, error) {
 				matchedQty = resting.Quantity
 			}
 
+			// Same deterministic trade construction for sell aggressors
 			trade := Trade{
-				ID:               fmt.Sprintf("t-%d", time.Now().UnixNano()),
+				ID:               fmt.Sprintf("t-%d", s.TradeSeq),
 				RestingOrderID:   resting.OrderID,
 				AggressorOrderID: incoming.OrderID,
 				PriceTicks:       bestBidPrice, // price of resting order
 				Quantity:         matchedQty,
-				TimestampUnixNs:  time.Now().UnixNano(),
+				TimestampUnixNs:  cmd.TimestampUnixNs,
 			}
+			s.TradeSeq++
 
 			trades = append(trades, trade)
 
@@ -212,7 +274,7 @@ func Apply(s *State, cmd Command) (*State, []Trade, error) {
 	// mark the order as seen
 	s.SeenClientOrderIDs[incoming.ClientOrderID] = incoming.OrderID
 
-	return s, trades, nil
+	return s, ApplyResult{OrderID: incoming.OrderID, Trades: trades}, nil
 }
 
 // get lowest resting ask price which incoming buy order will match against first
