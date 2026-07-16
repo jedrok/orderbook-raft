@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"sync"
 
 	pb "orderbook-raft/api"
 	"orderbook-raft/orderbook"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // pbSideToOrderbookSide converts the wire-format Side generated from
@@ -18,7 +21,7 @@ func pbSideToOrderbookSide(s pb.Side) (orderbook.Side, error) {
 	case pb.Side_SELL:
 		return orderbook.Sell, nil
 	default:
-		return 0, fmt.Errorf("Invalid side: %v", s)
+		return 0, orderbook.ErrInvalidSide
 	}
 }
 
@@ -34,13 +37,17 @@ func orderbookSideToPBSide(s orderbook.Side) pb.Side {
 	}
 }
 
+// Proposer is the durability + apply seam (WAL today, Raft later)
+// Returns ApplyResult so the API layer does not invent order IDs
 type Proposer interface {
-	Propose(ctx context.Context, cmd orderbook.Command) (orderID string, trades []orderbook.Trade, err error)
+	Propose(ctx context.Context, cmd orderbook.Command) (orderbook.ApplyResult, error)
 }
 
 type Server struct {
 	pb.UnimplementedOrderBookServer
-	proposer    Proposer
+	proposer Proposer
+	// submitMu serializes Propose+publish so trade tape order matches apply order
+	submitMu    sync.Mutex
 	mu          sync.Mutex
 	subscribers map[chan *pb.Trade]struct{}
 }
@@ -53,27 +60,20 @@ func New(p Proposer) *Server {
 }
 
 func (s *Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitResponse, error) {
+	// Edge validation maps cleanly to gRPC codes, Apply validates again
+	if req.ClientOrderId == "" {
+		return nil, status.Error(codes.InvalidArgument, orderbook.ErrEmptyClientOrderID.Error())
+	}
 	if req.Quantity <= 0 {
-		return &pb.SubmitResponse{
-			Accepted:     false,
-			RejectReason: "quantity must be greater than zero",
-		}, nil
+		return nil, status.Error(codes.InvalidArgument, orderbook.ErrInvalidQuantity.Error())
 	}
-
 	if req.PriceTicks <= 0 {
-		return &pb.SubmitResponse{
-			Accepted:     false,
-			RejectReason: "price must be greater than zero",
-		}, nil
+		return nil, status.Error(codes.InvalidArgument, orderbook.ErrInvalidPrice.Error())
 	}
 
-	// convert the side
 	side, err := pbSideToOrderbookSide(req.Side)
 	if err != nil {
-		return &pb.SubmitResponse{
-			Accepted:     false,
-			RejectReason: err.Error(),
-		}, nil
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	cmd := orderbook.Command{
@@ -84,22 +84,32 @@ func (s *Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitR
 		Quantity:      req.Quantity,
 	}
 
-	// send command to WAL thru the proposer interface
-	orderID, trades, err := s.proposer.Propose(ctx, cmd)
+	// Hold submitMu across propose + publish so concurrent submits cannot
+	// reorder the trade stream relative to apply order
+	s.submitMu.Lock()
+	result, err := s.proposer.Propose(ctx, cmd)
 	if err != nil {
+		s.submitMu.Unlock()
+		// Infra or unexpected failures are real status codes, not Accepted:false
+		return nil, mapProposeErr(err)
+	}
+
+	if len(result.Trades) > 0 {
+		s.publishTrades(result.Trades)
+	}
+	s.submitMu.Unlock()
+
+	// Explicit duplicate response: same order id and not a silent "accepted"
+	if result.Duplicate {
 		return &pb.SubmitResponse{
+			OrderId:      result.OrderID,
 			Accepted:     false,
-			RejectReason: fmt.Sprintf("Failed to propose order: %v", err),
+			RejectReason: "duplicate client_order_id",
 		}, nil
 	}
 
-	// blast any generated trades to subs
-	if len(trades) > 0 {
-		s.publishTrades(trades)
-	}
-
 	return &pb.SubmitResponse{
-		OrderId:  orderID,
+		OrderId:  result.OrderID,
 		Accepted: true,
 	}, nil
 }
@@ -125,7 +135,7 @@ func (s *Server) publishTrades(trades []orderbook.Trade) {
 			case ch <- pbTrade:
 				// Successfully queued for this client
 			default:
-				// client is slow remove them
+				// Slow client: drop them; stream handler surfaces ResourceExhausted (M3).
 				delete(s.subscribers, ch)
 				close(ch)
 			}
@@ -135,10 +145,7 @@ func (s *Server) publishTrades(trades []orderbook.Trade) {
 
 func (s *Server) Cancel(ctx context.Context, req *pb.CancelRequest) (*pb.CancelResponse, error) {
 	if req.OrderId == "" {
-		return &pb.CancelResponse{
-			Cancelled: false,
-			Reason:    "order_id cant be empty",
-		}, nil
+		return nil, status.Error(codes.InvalidArgument, orderbook.ErrEmptyOrderID.Error())
 	}
 
 	cmd := orderbook.Command{
@@ -146,11 +153,18 @@ func (s *Server) Cancel(ctx context.Context, req *pb.CancelRequest) (*pb.CancelR
 		OrderID: req.OrderId,
 	}
 
-	_, _, err := s.proposer.Propose(ctx, cmd)
+	s.submitMu.Lock()
+	result, err := s.proposer.Propose(ctx, cmd)
+	s.submitMu.Unlock()
 	if err != nil {
+		return nil, mapProposeErr(err)
+	}
+
+	// Unknown ids are not cancelled
+	if !result.Canceled {
 		return &pb.CancelResponse{
 			Cancelled: false,
-			Reason:    fmt.Sprintf("Failed to execute cancel: %v", err),
+			Reason:    "order not found",
 		}, nil
 	}
 
@@ -182,12 +196,30 @@ func (s *Server) StreamTrades(req *pb.StreamTradesRequest, stream pb.OrderBook_S
 			return stream.Context().Err()
 		case trade, ok := <-ch:
 			if !ok {
-				// client was  closed by publishtrades
-				return nil
+				// Channel closed by publishTrades on slow consumer, not a clean end
+				return status.Error(codes.ResourceExhausted, "trade stream consumer too slow")
 			}
 			if err := stream.Send(trade); err != nil {
 				return err
 			}
 		}
+	}
+}
+
+// mapProposeErr turns proposer/WAL failures into proper gRPC codes
+func mapProposeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	// Validation errors that slipped through still map to InvalidArgument
+	switch {
+	case errors.Is(err, orderbook.ErrEmptyClientOrderID),
+		errors.Is(err, orderbook.ErrEmptyOrderID),
+		errors.Is(err, orderbook.ErrInvalidQuantity),
+		errors.Is(err, orderbook.ErrInvalidPrice),
+		errors.Is(err, orderbook.ErrInvalidSide):
+		return status.Error(codes.InvalidArgument, err.Error())
+	default:
+		return status.Errorf(codes.Internal, "propose failed: %v", err)
 	}
 }
